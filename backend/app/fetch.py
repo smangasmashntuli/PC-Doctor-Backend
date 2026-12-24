@@ -66,11 +66,6 @@ class LaptopSetupResponse(LaptopSetupBase):
         from_attributes = True
 
 
-class SetupStatusResponse(BaseModel):
-    needs_setup: bool
-    laptop: Optional[LaptopSetupResponse] = None
-
-
 # Phase 1: RAG Engine Models
 class LaptopSpecsBase(BaseModel):
     cpu: Optional[str] = None
@@ -115,6 +110,12 @@ class LaptopSpecsResponse(LaptopSpecsBase):
 class LaptopIngestRequest(BaseModel):
     brand: str
     model_name: str
+
+
+class SetupStatusResponse(BaseModel):
+    needs_setup: bool
+    laptop: Optional[LaptopSetupResponse] = None
+    specs: Optional[LaptopSpecsResponse] = None
 
 
 class LaptopIngestResponse(BaseModel):
