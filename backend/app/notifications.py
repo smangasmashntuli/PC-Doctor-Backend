@@ -1,5 +1,5 @@
 #notifications.py
-import os
+import json
 import logging
 from typing import List, Dict, Optional, Any
 from datetime import datetime, timedelta
@@ -24,7 +24,7 @@ class NotificationService:
         },
         'battery_calibration': {
             'title': '🔋 Battery Health Check',
-            'message': 'Calibrate your {brand} {model} battery by fully charging and discharging it once every 3 months.',
+            'message': 'Check the battery health of your {brand} {model} using your laptop’s built-in diagnostics.',
             'frequency_days': 90,
             'priority': 'low'
         },
@@ -82,9 +82,6 @@ class NotificationService:
             LaptopSpecs.laptop_setup_id == laptop_setup.id
         ).first()
         
-        if not laptop_specs:
-            logger.warning(f"No laptop specs found for user {user_id}")
-            return []
         
         # Check which alerts are due
         notifications_to_create = []
@@ -95,9 +92,9 @@ class NotificationService:
                 message = template['message'].format(
                     brand=laptop_setup.brand,
                     model=laptop_setup.model,
-                    os=laptop_specs.os or 'your operating system',
-                    gpu=laptop_specs.gpu or 'graphics',
-                    storage=laptop_specs.storage or 'storage'
+                    os=getattr(laptop_specs, 'os', None) or 'your operating system',
+                    gpu=getattr(laptop_specs, 'gpu', None) or 'graphics',
+                    storage=getattr(laptop_specs, 'storage', None) or 'storage'
                 )
                 
                 notification = Notification(
@@ -106,25 +103,18 @@ class NotificationService:
                     message=message,
                     notification_type='maintenance',
                     priority=template['priority'],
-                    metadata_json={
+                    metadata_json=json.dumps({
                         'template_key': template_key,
                         'laptop_setup_id': laptop_setup.id
-                    }
+                    })
                 )
                 notifications_to_create.append(notification)
         
         # Bulk insert notifications
-        created_notifications = []
         if notifications_to_create:
-            try:
-                db.bulk_save_objects(notifications_to_create)
-                db.commit()
-                created_notifications = notifications_to_create
-                logger.info(f"Created {len(created_notifications)} maintenance alerts for user {user_id}")
-            except Exception as e:
-                db.rollback()
-                logger.error(f"Error creating notifications: {e}")
-        
+            db.add_all(notifications_to_create)
+            db.commit()
+
         return [
             {
                 'id': n.id,
@@ -135,7 +125,7 @@ class NotificationService:
                 'is_read': n.is_read,
                 'created_at': n.created_at.isoformat()
             }
-            for n in created_notifications
+            for n in notifications_to_create
         ]
     
     def _is_alert_due(
@@ -171,7 +161,7 @@ class NotificationService:
             return True  # Never sent before
         
         # Check if enough time has passed
-        time_since_last = datetime.utcnow() - last_notification.created_at
+        time_since_last = datetime.now(last_notification.created_at.tzinfo) - last_notification.created_at
         return time_since_last >= timedelta(days=template['frequency_days'])
     
     def get_user_notifications(
