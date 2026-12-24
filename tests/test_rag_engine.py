@@ -3,6 +3,7 @@ import pytest
 import sys
 import os
 from unittest.mock import Mock, patch, AsyncMock
+from contextlib import nullcontext
 from datetime import datetime, timedelta
 
 # Add parent directory to path for imports
@@ -12,7 +13,7 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')
 sys.modules['chromadb'] = Mock()
 sys.modules['chromadb.config'] = Mock()
 
-from backend.app.rag_engine import RAGEngine
+from backend.app.rag_engine import DocumentationUnavailable, RAGEngine
 from backend.app.vector_store import VectorStore
 from backend.app.models import LaptopSpecs, LaptopSetup, Users
 from backend.app.fetch import LaptopIngestResponse
@@ -30,7 +31,7 @@ class TestRAGEngine:
             
             engine = RAGEngine()
             engine.vector_store = mock_vector_store
-            return engine
+            yield engine
     
     @pytest.fixture
     def mock_db_session(self):
@@ -72,15 +73,10 @@ class TestRAGEngine:
             mock_db = Mock()
             mock_db_class.return_value = mock_db
             
-            # The code issues exactly two lookups against the session:
-            #   db.query(LaptopSetup).filter(...).first()  -> None (create)
-            #   db.query(LaptopSpecs).filter(...).first()  -> None (create)
-            # Wire the chain the way it is actually traversed:
-            # db.query(...).filter(...).first()
-            mock_db.query.return_value.filter.return_value.first.side_effect = [
-                None,  # No existing laptop setup
-                None,  # No existing specs
-            ]
+            mock_db.query.return_value.filter.return_value.with_for_update.return_value.first.return_value = LaptopSetup(
+                id=1, user_id=1, brand="Dell", model="XPS 15 9520"
+            )
+            mock_db.query.return_value.filter.return_value.first.return_value = None
 
             # A real session.refresh() repopulates primary keys after commit;
             # a bare Mock does not, so emulate it. Without this the returned
@@ -114,32 +110,13 @@ class TestRAGEngine:
             assert mock_db.refresh.called
     
     @pytest.mark.asyncio
-    async def test_ingest_laptop_specs_with_existing_setup(self, rag_engine):
-        """Test ingestion when laptop setup already exists"""
-        with patch.object(rag_engine, '_search_laptop_documentation') as mock_search, \
-             patch.object(rag_engine, '_scrape_specs_from_sources') as mock_scrape, \
-             patch('backend.app.rag_engine.SessionLocal') as mock_db_class:
-            
-            mock_search.return_value = []
-            mock_scrape.return_value = []
-            
-            mock_db = Mock()
-            mock_db_class.return_value = mock_db
-            
-            # Mock existing laptop setup
-            mock_laptop_setup = Mock()
-            mock_laptop_setup.id = 1
-            mock_db.query.return_value.filter.return_value.first.return_value = mock_laptop_setup
-            
-            result = await rag_engine.ingest_laptop_specs(
-                brand="Dell",
-                model_name="XPS 15 9520",
-                user_id=1
-            )
-            
-            assert result["message"] == "Laptop specs ingested successfully"
-            assert result["laptop_setup_id"] == 1
-    
+    async def test_ingest_without_verified_sources_does_not_write(self, rag_engine):
+        with patch.object(rag_engine, '_search_laptop_documentation', return_value=[]), \
+             patch('backend.app.rag_engine.SessionLocal') as session:
+            with pytest.raises(DocumentationUnavailable):
+                await rag_engine.ingest_laptop_specs("Dell", "XPS 15 9520", 1)
+            session.assert_not_called()
+
     def test_extract_cpu_intel(self, rag_engine):
         """Test CPU extraction for Intel processors"""
         text = "Intel Core i7-12700H Processor, 14 cores"
@@ -240,20 +217,12 @@ class TestRAGEngine:
     
     def test_store_in_vector_db(self, rag_engine):
         """Test storing specs in vector database"""
-        specs = {
-            'cpu': 'Intel Core i7-12700H',
-            'gpu': 'NVIDIA RTX 3050 Ti',
-            'ram': '16GB DDR5',
-            'storage': '512GB SSD',
-            'display': '15.6" FHD',
-            'ports': ['USB-C', 'USB-A', 'HDMI'],
-            'known_issues': ['Battery drain'],
-            'source_urls': ['https://example.com/specs']
-        }
-        
-        chunks_stored = rag_engine._store_in_vector_db(specs, "Dell", "XPS 15")
-        
-        assert chunks_stored > 0
+        sources = [{
+            "url": "https://www.dell.com/specifications",
+            "title": "Dell XPS 15",
+            "content": "Intel Core i7-12700H processor and 16GB DDR5 RAM.",
+        }]
+        rag_engine._index_sources(sources, "Dell", "XPS 15")
         assert rag_engine.vector_store.add_documentation_chunk.called
         
         # Verify metadata
@@ -310,28 +279,20 @@ class TestRAGEngine:
     
     @pytest.mark.asyncio
     async def test_scrape_specs_from_sources(self, rag_engine):
-        """Test scraping specs from source URLs"""
-        with patch('requests.get') as mock_get:
-            mock_response = Mock()
-            mock_response.text = """
-            <html>
-                <body>
-                    <h1>Dell XPS 15 9520</h1>
-                    <p>Intel Core i7-12700H, 16GB DDR5, 512GB SSD</p>
-                </body>
-            </html>
-            """
-            mock_get.return_value = mock_response
-            
-            sources = [
-                {'url': 'https://www.dell.com/support', 'title': 'Dell Support'}
-            ]
-            
+        html = b"""<html><head><title>Dell XPS 15 9520</title></head>
+            <main>Intel Core i7-12700H, 16GB DDR5, 512GB SSD</main></html>"""
+        response = Mock(is_redirect=False, headers={"Content-Type": "text/html"})
+        response.iter_content.side_effect = lambda **kwargs: iter([html])
+        url = "https://www.dell.com/support"
+        sources = [
+            {"url": url, "title": "Dell Support", "brand": "Dell", "model": "XPS 15 9520"},
+            {"url": url, "title": "Dell Support", "brand": "Dell", "model": "XPS 15 9530"},
+        ]
+        with patch("requests.get", side_effect=lambda *args, **kwargs: nullcontext(response)):
             scraped = await rag_engine._scrape_specs_from_sources(sources)
-            
-            assert len(scraped) > 0
-            assert scraped[0]['url'] == 'https://www.dell.com/support'
-            assert 'content' in scraped[0]
+        assert len(scraped) == 1
+        assert scraped[0]["url"] == url
+        assert "512GB SSD" in scraped[0]["content"]
 
 
 class TestVectorStore:
@@ -357,7 +318,7 @@ class TestVectorStore:
         )
         
         assert result is True
-        vector_store.collection.add.assert_called_once()
+        vector_store.collection.upsert.assert_called_once()
     
     def test_search_similar_chunks(self, vector_store):
         """Test searching for similar chunks"""
@@ -434,13 +395,9 @@ class TestPhase1Integration:
             mock_specs.storage = "512GB SSD"
             mock_specs.source_urls = '["https://dell.com/specs"]'
             
-            # Setup query side effects
-            mock_db.query.return_value.filter.return_value.first.side_effect = [
-                None,  # No existing laptop setup
-                None,  # No existing specs
-                mock_specs  # Return specs after creation
-            ]
-            
+            mock_db.query.return_value.filter.return_value.with_for_update.return_value.first.return_value = mock_laptop_setup
+            mock_db.query.return_value.filter.return_value.first.return_value = None
+
             # Create RAG engine and ingest
             from backend.app.rag_engine import RAGEngine
             engine = RAGEngine()
@@ -464,7 +421,7 @@ class TestPhase1Integration:
                 result = await engine.ingest_laptop_specs("Dell", "XPS 15 9520", 1)
                 
                 # Verify MySQL storage
-                assert mock_db.add.call_count >= 2  # LaptopSetup + LaptopSpecs
+                assert mock_db.add.call_count == 1  # Specs for the registered laptop
                 assert mock_db.commit.called
                 
                 # Verify ChromaDB storage with source URLs
