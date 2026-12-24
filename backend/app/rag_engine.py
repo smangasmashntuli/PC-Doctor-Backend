@@ -1,4 +1,6 @@
 #rag_engine.py
+import asyncio
+import os
 import requests
 from bs4 import BeautifulSoup
 import re
@@ -15,9 +17,49 @@ from backend.app.database import SessionLocal
 logger = logging.getLogger(__name__)
 
 
+MANUFACTURER_DOMAINS = {
+    "acer": ("acer.com",),
+    "apple": ("apple.com",),
+    "asus": ("asus.com",),
+    "dell": ("dell.com", "delltechnologies.com"),
+    "hp": ("hp.com",),
+    "hewlett packard": ("hp.com",),
+    "lenovo": ("lenovo.com",),
+    "microsoft": ("microsoft.com",),
+    "msi": ("msi.com",),
+    "samsung": ("samsung.com",),
+}
+
+
+class DocumentationUnavailable(Exception):
+    pass
+
+
+def official_url(url: str, brand: str) -> bool:
+    try:
+        parsed = urlparse(url)
+        host = parsed.hostname or ""
+        return (
+            parsed.scheme == "https"
+            and parsed.port in (None, 443)
+            and parsed.username is None
+            and any(host == domain or host.endswith("." + domain)
+                    for domain in MANUFACTURER_DOMAINS.get(brand.casefold().strip(), ()))
+        )
+    except ValueError:
+        return False
+
+
+def model_matches(model: str, text: str) -> bool:
+    tokens = re.findall(r"[a-z0-9]+", model.casefold())
+    if not tokens:
+        return False
+    pattern = r"(?<![a-z0-9])" + r"[\W_]*".join(map(re.escape, tokens)) + r"(?![a-z0-9])"
+    return bool(re.search(pattern, text.casefold()))
+
+
 class RAGEngine:
     def __init__(self):
-        self.vector_store = get_vector_store()
         self.headers = {
             'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'
         }
@@ -35,59 +77,23 @@ class RAGEngine:
             Dict with ingestion results
         """
         try:
-            # Step 1: Search for official documentation
             search_results = await self._search_laptop_documentation(brand, model_name)
-            
-            # Step 2: Scrape and extract specs from top results
             scraped_data = await self._scrape_specs_from_sources(search_results)
-            
-            # Step 3: Parse and structure the specs
             structured_specs = self._parse_specs(scraped_data, brand, model_name)
-
-            # Regex extraction is intentionally conservative; use Gemini to fill
-            # fields that source pages do not expose as plain text.
             core_fields = ("cpu", "gpu", "ram", "storage", "display", "os")
-            if sum(bool(structured_specs.get(field)) for field in core_fields) < 2:
-                try:
-                    from backend.app.gemini_service import get_gemini_service
+            if not any(structured_specs[field] for field in (*core_fields, "ports")):
+                raise DocumentationUnavailable("No matching manufacturer specifications were found.")
 
-                    enriched_specs = await get_gemini_service().enrich_laptop_specs(
-                        brand=brand,
-                        model_name=model_name,
-                        current_specs=structured_specs,
-                    )
-                    for field, value in enriched_specs.items():
-                        if not structured_specs.get(field):
-                            structured_specs[field] = value
-                except Exception as enrichment_error:
-                    logger.warning(f"Gemini laptop spec enrichment unavailable: {enrichment_error}")
-            
-            # Step 4: Store in vector database
-            sources_found = self._store_in_vector_db(structured_specs, brand, model_name)
-            
-            # Step 5: Save to MySQL
             db = SessionLocal()
             try:
                 # Get or create the user's single laptop setup
                 laptop_setup = db.query(LaptopSetup).filter(
                     LaptopSetup.user_id == user_id
-                ).first()
+                ).with_for_update().first()
                 
-                if not laptop_setup:
-                    laptop_setup = LaptopSetup(
-                        user_id=user_id,
-                        brand=brand,
-                        model=model_name
-                    )
-                    db.add(laptop_setup)
-                    db.commit()
-                    db.refresh(laptop_setup)
-                elif laptop_setup.brand != brand or laptop_setup.model != model_name:
-                    laptop_setup.brand = brand
-                    laptop_setup.model = model_name
-                    db.commit()
-                    db.refresh(laptop_setup)
-                
+                if not laptop_setup or (laptop_setup.brand, laptop_setup.model) != (brand, model_name):
+                    raise DocumentationUnavailable("The registered laptop changed. Refresh and try again.")
+
                 # Create or update laptop specs
                 specs = db.query(LaptopSpecs).filter(
                     LaptopSpecs.laptop_setup_id == laptop_setup.id
@@ -97,33 +103,25 @@ class RAGEngine:
                     specs = LaptopSpecs(laptop_setup_id=laptop_setup.id)
                     db.add(specs)
                 
-                # Update specs
-                specs.cpu = structured_specs.get('cpu')
-                specs.gpu = structured_specs.get('gpu')
-                specs.ram = structured_specs.get('ram')
-                specs.storage = structured_specs.get('storage')
-                specs.display = structured_specs.get('display')
-                specs.ports = json.dumps(structured_specs.get('ports', []))
-                specs.os = structured_specs.get('os')
-                specs.known_issues = json.dumps(structured_specs.get('known_issues', []))
-                # Only overwrite the stored image when scraping actually found
-                # a new one. Assigning the (usually None) scraped value here
-                # wiped a previously generated image on every re-ingest, which
-                # is why the UI stopped showing it.
-                scraped_image_url = structured_specs.get('image_url')
-                if scraped_image_url:
-                    specs.image_url = scraped_image_url
-                specs.source_urls = json.dumps(structured_specs.get('source_urls', []))
+                for field in core_fields:
+                    if structured_specs[field]:
+                        setattr(specs, field, structured_specs[field])
+                if structured_specs["ports"]:
+                    specs.ports = json.dumps(structured_specs["ports"])
+                if structured_specs["image_url"]:
+                    specs.image_url = structured_specs["image_url"]
+                specs.source_urls = json.dumps(structured_specs["source_urls"])
                 specs.updated_at = datetime.utcnow()
                 
                 db.commit()
                 db.refresh(specs)
                 
+                await asyncio.to_thread(self._index_sources, scraped_data, brand, model_name)
                 return {
                     "message": "Laptop specs ingested successfully",
                     "laptop_setup_id": laptop_setup.id,
                     "specs": specs,
-                    "sources_found": sources_found
+                    "sources_found": len(scraped_data)
                 }
                 
             finally:
@@ -134,156 +132,145 @@ class RAGEngine:
             raise
     
     async def _search_laptop_documentation(self, brand: str, model_name: str) -> List[Dict]:
-        """Search for official documentation and spec sheets"""
-        search_queries = [
-            f"{brand} {model_name} specifications",
-            f"{brand} {model_name} manual pdf",
-            f"{brand} {model_name} tech specs",
-            f"{brand} {model_name} review specs"
-        ]
-        
-        results = []
-        
-        # DuckDuckGo is used because it needs no API key. It intermittently
-        # answers HTTP 202 (bot challenge) with an empty result set, so we try
-        # both endpoints and both the dedicated and generic anchor selectors.
-        endpoints = (
-            "https://html.duckduckgo.com/html/",
-            "https://lite.duckduckgo.com/lite/",
-        )
+        return await asyncio.to_thread(self._search, brand, model_name)
 
-        for query in search_queries[:2]:  # Limit to 2 queries to avoid rate limits
-            for endpoint in endpoints:
-                if len(results) >= 5:
-                    break
+    def _search(self, brand: str, model_name: str) -> List[Dict]:
+        domains = MANUFACTURER_DOMAINS.get(brand.casefold().strip(), ())
+        if not domains:
+            return []
+
+        query = f'site:{domains[0]} "{model_name}" {brand} specifications'
+        candidates = []
+        brave_key = os.getenv("BRAVE_SEARCH_API_KEY")
+        if brave_key:
+            try:
+                response = requests.get(
+                    "https://api.search.brave.com/res/v1/web/search",
+                    params={"q": query, "count": 10},
+                    headers={"X-Subscription-Token": brave_key},
+                    timeout=8,
+                    allow_redirects=False,
+                )
+                response.raise_for_status()
+                candidates.extend((item["url"], item["title"])
+                                  for item in response.json().get("web", {}).get("results", [])
+                                  if item.get("url") and item.get("title"))
+            except (requests.RequestException, ValueError):
+                logger.warning("Brave laptop search unavailable")
+
+        if not any(official_url(url, brand) for url, _ in candidates):
+            for endpoint, selector in (
+                ("https://html.duckduckgo.com/html/", "a.result__a"),
+                ("https://lite.duckduckgo.com/lite/", "a.result-link"),
+            ):
                 try:
-                    response = requests.get(
-                        endpoint,
-                        params={"q": query},
-                        headers=self.headers,
-                        timeout=10,
-                    )
-                    status_code = getattr(response, "status_code", None)
-                    # Only reject when we can positively identify a failure;
-                    # a non-integer value means the response is not a real
-                    # HTTP result (e.g. a test double) so we parse it anyway.
-                    if isinstance(status_code, int) and status_code != 200:
-                        logger.warning(
-                            f"Search endpoint {endpoint} returned HTTP {status_code}"
-                        )
+                    response = requests.get(endpoint, params={"q": query}, headers=self.headers, timeout=6)
+                    if response.status_code != 200:
                         continue
+                    for anchor in BeautifulSoup(response.text, "html.parser").select(selector):
+                        url = self._normalize_result_url(anchor.get("href", ""))
+                        if url:
+                            candidates.append((url, anchor.get_text(" ", strip=True)))
+                    if any(official_url(url, brand) for url, _ in candidates):
+                        break
+                except requests.RequestException:
+                    logger.warning("DuckDuckGo laptop search unavailable")
 
-                    soup = BeautifulSoup(response.text, 'html.parser')
-                    anchors = soup.find_all('a', class_='result__a', limit=5) or \
-                        soup.find_all('a', class_='result-link', limit=5)
-                    if not anchors:
-                        # Generic fallback: any absolute http(s) link that is
-                        # not itself a search-engine page.
-                        anchors = [
-                            a for a in soup.find_all('a', href=True)
-                            if a['href'].startswith('http')
-                        ][:5]
+        if domains[0] == "dell.com":
+            # Dell publishes model-specific support URLs with a product slug.
+            model = re.sub(r"^dell\s+", "", model_name.casefold())
+            slug = re.sub(r"[^a-z0-9]+", "-", model).strip("-")
+            if slug:
+                candidates.append((
+                    f"https://www.dell.com/support/product-details/en-us/product/{slug}-laptop/resources/manuals",
+                    model_name,
+                ))
 
-                    for anchor in anchors:
-                        if len(results) >= 5:
-                            break
-                        href = self._normalize_result_url(anchor.get('href', ''))
-                        title = anchor.get_text(strip=True)
-                        if not href or not title:
-                            continue
-                        results.append({
-                            'url': href,
-                            'title': title,
-                            'source': 'duckduckgo'
-                        })
-                except Exception as e:
-                    logger.warning(f"Search failed for query '{query}' at {endpoint}: {e}")
-
-        # De-duplicate while preserving order
-        seen = set()
-        deduped = []
-        for item in results:
-            if item['url'] in seen:
-                continue
-            seen.add(item['url'])
-            deduped.append(item)
-        results = deduped
-        
-        # Prioritize official sources
-        official_domains = [f'{brand.lower()}.com', f'{brand.lower()}.co.uk']
-        prioritized_results = sorted(
-            results,
-            key=lambda x: any(domain in x['url'].lower() for domain in official_domains),
-            reverse=True
-        )
-        
-        return prioritized_results[:5]  # Return top 5 results
+        sources = {}
+        for url, title in candidates:
+            if official_url(url, brand):
+                sources.setdefault(url, {"url": url, "title": title, "brand": brand, "model": model_name})
+        return list(sources.values())[:5]
 
     @staticmethod
     def _normalize_result_url(href: str) -> Optional[str]:
-        """Resolve a search-result href into a direct http(s) URL.
-
-        DuckDuckGo wraps outbound links in ``/l/?uddg=<encoded>`` redirects,
-        and returns protocol-relative links on the lite endpoint.
-        """
-        if not href:
-            return None
-
-        href = href.strip()
-        if href.startswith('//'):
-            href = 'https:' + href
-
-        parsed = urlparse(href)
-        if parsed.netloc.endswith('duckduckgo.com') and parsed.path.startswith('/l/'):
-            target = parse_qs(parsed.query).get('uddg', [None])[0]
-            if target:
-                href = target
-
-        if not href.startswith(('http://', 'https://')):
-            return None
-
-        host = urlparse(href).netloc.lower()
-        if 'duckduckgo.com' in host:
-            return None
-        return href
+        parsed = urlparse(urljoin("https://duckduckgo.com/", href.strip()))
+        if parsed.hostname in ("duckduckgo.com", "html.duckduckgo.com", "lite.duckduckgo.com"):
+            return parse_qs(parsed.query).get("uddg", [None])[0] if parsed.path == "/l/" else None
+        return parsed.geturl()
 
     async def _scrape_specs_from_sources(self, sources: List[Dict]) -> List[Dict]:
-        """Scrape laptop specs from source URLs"""
-        scraped_data = []
-        
-        for source in sources[:3]:  # Limit to top 3 sources
-            try:
-                response = requests.get(source['url'], headers=self.headers, timeout=15)
-                soup = BeautifulSoup(response.text, 'lxml')
-                
-                # Extract text content
-                text_content = soup.get_text(separator=' ', strip=True)
-                
-                # Remove excessive whitespace
-                text_content = re.sub(r'\s+', ' ', text_content)
+        pages = await asyncio.gather(*(asyncio.to_thread(self._scrape_source, source) for source in sources))
+        usable = [page for page in pages if page]
+        visited = {page["url"] for page in usable}
+        linked = {}
+        for page in usable:
+            for candidate in page["linked_sources"]:
+                if candidate["url"] not in visited:
+                    linked.setdefault(candidate["url"], candidate)
+        if linked:
+            documents = await asyncio.gather(*(
+                asyncio.to_thread(self._scrape_source, source)
+                for source in list(linked.values())[:3]
+            ))
+            usable.extend(page for page in documents if page)
+        return usable
 
-                image_url = None
-                image_tag = (
-                    soup.find('meta', property='og:image')
-                    or soup.find('meta', attrs={'name': 'twitter:image'})
-                )
-                if image_tag and image_tag.get('content'):
-                    image_url = urljoin(source['url'], image_tag['content'])
-                
-                scraped_data.append({
-                    'url': source['url'],
-                    'title': source['title'],
-                    'content': text_content[:5000],  # Limit content size
-                    'image_url': image_url,
-                    'scraped_at': datetime.utcnow().isoformat()
-                })
-                
-            except Exception as e:
-                logger.warning(f"Failed to scrape {source['url']}: {e}")
-                continue
-        
-        return scraped_data
-    
+    def _scrape_source(self, source: Dict) -> Optional[Dict]:
+        url = source["url"]
+        brand = source["brand"]
+        try:
+            for _ in range(4):
+                if not official_url(url, brand):
+                    return None
+                with requests.get(url, headers=self.headers, timeout=8, stream=True, allow_redirects=False) as response:
+                    if response.is_redirect:
+                        url = urljoin(url, response.headers["Location"])
+                        continue
+                    response.raise_for_status()
+                    if "html" not in response.headers.get("Content-Type", "").lower():
+                        return None
+                    body = bytearray()
+                    for chunk in response.iter_content(chunk_size=32768):
+                        body.extend(chunk)
+                        if len(body) >= 2_000_000:
+                            break
+                break
+            else:
+                return None
+        except requests.RequestException:
+            logger.info("Manufacturer page unavailable: %s", url)
+            return None
+
+        soup = BeautifulSoup(bytes(body), "html.parser")
+        headings = " ".join(tag.get_text(" ", strip=True) for tag in soup.select("title, h1"))
+        if not model_matches(source["model"], headings):
+            return None
+        for tag in soup.select("script, style, nav, header, footer, noscript"):
+            tag.decompose()
+        main = soup.select_one("main, article, [role=main]") or soup
+        linked_sources = []
+        for link in main.select("a[href]"):
+            label = link.get_text(" ", strip=True)
+            target = urljoin(url, link["href"])
+            if (
+                re.search(r"specifications|service manual", label, re.IGNORECASE)
+                and model_matches(source["model"], label)
+                and official_url(target, brand)
+                and not urlparse(target).path.lower().endswith(".pdf")
+            ):
+                linked_sources.append({**source, "url": target, "title": label})
+        image_url = None
+        # Only use a product-tagged image. Site banners are frequently in og:image.
+        if soup.select_one('meta[property="og:type"][content="product"]'):
+            image = soup.select_one('meta[property="og:image"][content]')
+            if image:
+                candidate = urljoin(url, image["content"])
+                if official_url(candidate, brand):
+                    image_url = candidate
+        return {"url": url, "title": headings, "content": main.get_text(" ", strip=True)[:16000],
+                "image_url": image_url, "linked_sources": linked_sources}
+
     def _parse_specs(self, scraped_data: List[Dict], brand: str, model_name: str) -> Dict:
         """Parse structured specs from scraped text using regex patterns"""
         combined_text = ' '.join([d['content'] for d in scraped_data])
@@ -300,7 +287,7 @@ class RAGEngine:
             'os': self._extract_os(combined_text),
             'known_issues': self._extract_known_issues(combined_text),
             'image_url': next((item.get('image_url') for item in scraped_data if item.get('image_url')), None),
-            'source_urls': list(set([d['url'] for d in scraped_data]))
+            'source_urls': list(dict.fromkeys(d['url'] for d in scraped_data))
         }
         
         return specs
@@ -311,7 +298,8 @@ class RAGEngine:
             r'(Intel\s+Core\s+i[3579]-\d+\w*(?:\s+Processor)?)',
             r'(AMD\s+Ryzen\s+[3579]\s+\d+\w*)',
             r'(Intel\s+Core\s+i[3579]\s+\d+\w*)',
-            r'(Apple\s+M[123]\s+chip)',
+            r'(Apple\s+M\d+(?:\s+(?:Pro|Max|Ultra))?\s+chip)',
+            r'(Intel\s+Core\s+Ultra\s+[579]\s+\d+\w*)',
         ]
         for pattern in patterns:
             match = re.search(pattern, text, re.IGNORECASE)
@@ -429,62 +417,24 @@ class RAGEngine:
         
         return issues[:5]  # Return top 5 issues
     
-    def _store_in_vector_db(self, specs: Dict, brand: str, model_name: str) -> int:
-        """Store specs as documentation chunks in ChromaDB"""
-        chunks_stored = 0
-        
-        # Create chunks for different spec sections
-        spec_chunks = [
-            {
-                'section': 'overview',
-                'text': f"{brand} {model_name} - {specs.get('cpu', 'N/A')} processor, {specs.get('ram', 'N/A')} RAM, {specs.get('storage', 'N/A')} storage.",
-            },
-            {
-                'section': 'processor',
-                'text': f"CPU: {specs.get('cpu', 'Not specified')}",
-            },
-            {
-                'section': 'memory',
-                'text': f"RAM: {specs.get('ram', 'Not specified')}",
-            },
-            {
-                'section': 'storage',
-                'text': f"Storage: {specs.get('storage', 'Not specified')}",
-            },
-            {
-                'section': 'display',
-                'text': f"Display: {specs.get('display', 'Not specified')}",
-            },
-            {
-                'section': 'ports',
-                'text': f"Ports: {', '.join(specs.get('ports', [])) or 'Not specified'}",
-            },
-            {
-                'section': 'known_issues',
-                'text': f"Known issues: {'; '.join(specs.get('known_issues', [])) or 'None reported'}",
-            }
-        ]
-        
-        for chunk in spec_chunks:
-            chunk_id = f"{brand}_{model_name}_{chunk['section']}_{datetime.utcnow().timestamp()}"
-            metadata = {
-                'chunk_id': chunk_id,
-                'brand': brand,
-                'model': model_name,
-                'section': chunk['section'],
-                'source_urls': json.dumps(specs.get('source_urls', [])),
-                'created_at': datetime.utcnow().isoformat()
-            }
-            
-            if self.vector_store.add_documentation_chunk(
-                chunk_id=chunk_id,
-                text=chunk['text'],
-                metadata=metadata
-            ):
-                chunks_stored += 1
-        
-        return chunks_stored
-    
+    def _index_sources(self, sources: List[Dict], brand: str, model_name: str):
+        try:
+            store = get_vector_store()
+            for source in sources:
+                for offset in range(0, len(source["content"]), 1600):
+                    chunk_id = json.dumps([brand, model_name, source["url"], offset])
+                    store.add_documentation_chunk(
+                        chunk_id=chunk_id,
+                        text=f"{source['title']} — {source['content'][offset:offset + 1800]}",
+                        metadata={
+                            "chunk_id": chunk_id, "brand": brand, "model": model_name,
+                            "section": "manufacturer documentation",
+                            "source_urls": json.dumps([source["url"]]),
+                        },
+                    )
+        except Exception:
+            logger.exception("Verified laptop specs were saved, but documentation indexing failed")
+
     def get_laptop_context(self, brand: str, model_name: str, query: str = "") -> str:
         """
         Retrieve relevant context for a laptop model from vector DB
@@ -497,7 +447,7 @@ class RAGEngine:
         Returns:
             Formatted context string for AI prompt
         """
-        chunks = self.vector_store.get_chunks_by_laptop(brand, model_name, n_results=5)
+        chunks = get_vector_store().get_chunks_by_laptop(brand, model_name, n_results=5)
         
         if not chunks:
             return f"No specific documentation found for {brand} {model_name}."

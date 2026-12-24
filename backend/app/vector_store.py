@@ -35,7 +35,7 @@ class VectorStore:
             embedding: Optional pre-computed embedding
         """
         try:
-            self.collection.add(
+            self.collection.upsert(
                 documents=[text],
                 metadatas=[metadata],
                 ids=[chunk_id],
