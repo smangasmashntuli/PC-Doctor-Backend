@@ -1,8 +1,8 @@
 #main.py
-from fastapi import FastAPI, Depends, HTTPException, status, BackgroundTasks
+from fastapi import FastAPI, Depends, HTTPException, status
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy.orm import Session
-from datetime import timedelta, datetime
+from datetime import timedelta
 from typing import List
 import json
 import logging
@@ -27,7 +27,7 @@ from backend.app.crud import get_user_by_email, get_user_by_name, create_user
 from backend.app.auth import authenticate_user, create_access_token, get_current_user
 from backend.app.database import sync_users_table_schema, sync_laptop_specs_schema
 from backend.app.setup import create_laptop_setup, get_laptop_setup_by_user_id
-from backend.app.rag_engine import get_rag_engine
+from backend.app.rag_engine import DocumentationUnavailable, get_rag_engine
 from backend.app.gemini_service import get_gemini_service
 from backend.app.safety_guardrails import get_safety_guardrails
 from backend.app.fetch import (
@@ -174,25 +174,11 @@ def read_user_me(current_user: User = Depends(get_current_user)):
 @app.post("/setup/", response_model=LaptopSetupResponse, status_code=status.HTTP_201_CREATED)
 async def register_laptop(
     laptop: LaptopSetupCreate,
-    background_tasks: BackgroundTasks,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
     # Create laptop setup
     laptop_setup = create_laptop_setup(db=db, user=current_user, laptop=laptop)
-    
-    # Trigger RAG ingestion in background (don't block the response)
-    try:
-        rag_engine = get_rag_engine()
-        background_tasks.add_task(
-            rag_engine.ingest_laptop_specs,
-            brand=laptop.brand,
-            model_name=laptop.model,
-            user_id=current_user.id
-        )
-    except Exception as e:
-        # Log error but don't fail the setup
-        print(f"Warning: Failed to trigger RAG ingestion: {e}")
     
     return laptop_setup
 
@@ -207,6 +193,7 @@ def setup_status(
     return {
         "needs_setup": laptop is None,
         "laptop": laptop,
+        "specs": db.query(LaptopSpecs).filter_by(laptop_setup_id=laptop.id).first() if laptop else None,
     }
 
 
@@ -223,54 +210,30 @@ async def ingest_laptop_specs(
     - **brand**: Laptop brand (e.g., "Dell", "Lenovo", "HP")
     - **model_name**: Model name/number (e.g., "XPS 15 9520", "ThinkPad T14")
     """
+    laptop = get_laptop_setup_by_user_id(db, current_user.id)
+    if not laptop or (laptop.brand, laptop.model) != (request.brand, request.model_name):
+        raise HTTPException(status_code=409, detail="Register this laptop before looking up its specifications.")
+    user_id = current_user.id
+    db.rollback()
     try:
         rag_engine = get_rag_engine()
         result = await rag_engine.ingest_laptop_specs(
             brand=request.brand,
             model_name=request.model_name,
-            user_id=current_user.id
+            user_id=user_id
         )
 
-        try:
-            gemini = get_gemini_service()
-            image_url = await gemini.generate_laptop_image(
-                brand=request.brand,
-                model_name=request.model_name,
-            )
-
-            # get_current_user already ran a query on this session, so a
-            # transaction (and its REPEATABLE READ snapshot) is open from
-            # before the ingestion above committed. Querying LaptopSpecs
-            # inside that stale snapshot returned None on first ingest, so
-            # the generated image was silently never saved. End the old
-            # transaction so this read observes the freshly written row.
-            db.rollback()
-
-            specs_record = db.query(LaptopSpecs).filter(
-                LaptopSpecs.laptop_setup_id == result["laptop_setup_id"]
-            ).first()
-            if specs_record:
-                specs_record.image_url = image_url
-                specs_record.updated_at = datetime.utcnow()
-                db.commit()
-                db.refresh(specs_record)
-
-                if result.get("specs"):
-                    result["specs"].image_url = image_url
-        except Exception as image_error:
-            logger.warning(f"Laptop image generation skipped: {image_error}")
-        
         return LaptopIngestResponse(
             message=result["message"],
             laptop_setup_id=result["laptop_setup_id"],
             specs=result.get("specs"),
             sources_found=result["sources_found"]
         )
-    except Exception as e:
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to ingest laptop specs: {str(e)}"
-        )
+    except DocumentationUnavailable as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception("Laptop documentation lookup failed")
+        raise HTTPException(status_code=503, detail="Laptop documentation is temporarily unavailable.") from exc
 
 
 @app.get("/laptop/{laptop_id}/3d-model", response_model=Laptop3DModelResponse)
@@ -314,13 +277,22 @@ async def explain_component(
     current_user: User = Depends(get_current_user),
     gemini = Depends(get_gemini_service),
 ):
+    general_explanations = {
+        "ram": "RAM is your laptop’s short-term workspace. Too little RAM can make apps slow down when several are open. Try closing unused apps and checking memory usage.",
+        "ssd": "An SSD stores your files and apps even when the laptop is off. If it is almost full, save a backup and check which files take up the most space.",
+        "battery": "The battery powers the laptop away from an outlet. Check the battery health report if it drains quickly. A swollen battery needs professional attention.",
+        "fan": "The fan moves heat out of your laptop. If it runs loudly, check that the vents are clear and use the laptop on a hard surface.",
+    }
+    general = general_explanations.get(request.component_name.casefold())
     try:
-        explanation = await gemini.explain_component(
+        explanation = general if gemini is None else await gemini.explain_component(
             component_name=request.component_name,
             laptop_brand=request.laptop_brand,
             laptop_model=request.laptop_model,
         )
 
+        if not explanation:
+            raise HTTPException(status_code=503, detail="Component explanation is unavailable.")
         return ExplainComponentResponse(
             component_name=request.component_name,
             laptop_brand=request.laptop_brand,
@@ -328,7 +300,11 @@ async def explain_component(
             explanation=explanation,
         )
     except Exception as e:
-        logger.error(f"Error explaining component: {e}")
+        if general:
+            return ExplainComponentResponse(**request.model_dump(), explanation=general)
+        if isinstance(e, HTTPException):
+            raise
+        logger.warning("Component explanation unavailable")
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Failed to explain component"
@@ -351,6 +327,10 @@ async def chat_message(
     - **session_id**: Optional session ID for continuing conversations
     - **message**: User's question or issue description
     """
+    risk_level, warning_data = safety.assess_risk(request.message)
+    if risk_level != RiskLevel.HIGH and gemini is None:
+        raise HTTPException(status_code=503, detail="AI chat requires a Gemini API key on the server.")
+
     try:
         # Get or create diagnostic session
         if request.session_id:
@@ -385,9 +365,6 @@ async def chat_message(
         db.add(user_message)
         db.commit()
         
-        # Check safety guardrails (already injected via dependency)
-        risk_level, warning_data = safety.assess_risk(request.message)
-        
         if risk_level == RiskLevel.HIGH:
             # High-risk issue detected - return warning
             response_text = warning_data['warning_message'] + "\n\n" + warning_data['action_recommendation']
@@ -409,7 +386,7 @@ async def chat_message(
                 session_id=session.id
             )
         
-        # Generate AI response (already injected via dependency)
+        # Generate AI response
         response_text = await gemini.get_chat_response(
             user_query=request.message,
             user_id=current_user.id,
@@ -501,6 +478,8 @@ async def search_youtube_tutorials(
     
     Returns cached results if available (24-hour TTL), otherwise fetches from YouTube API
     """
+    if not youtube.enabled:
+        raise HTTPException(status_code=503, detail="Tutorial search requires a YouTube API key on the server.")
     try:
         videos = await youtube.search_youtube_tutorials(
             brand=brand,
